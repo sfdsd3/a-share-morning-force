@@ -40,7 +40,15 @@ python -m venv .venv
 
 输出：stdout 打印 Markdown 表格；同时在 `outputs/` 下保存
 `top10_YYYYMMDD_HHMM.csv` 与 `.json`
-（含数据源、降级备注、评分池大小、每只的入选理由）。
+JSON 记录数据源、降级备注、评分池大小和入选理由，同时记录带北京时间偏移的
+启动时间 `started_at` 与榜单生成时间 `generated_at`。榜单按启动时刻标记早盘、
+午盘或常规交易时段外。腾讯量比行情提供时间时，CSV 和 JSON 保留该股票的
+`tencent_quote_at`，用于识别量比的实际行情时点。
+
+北京时间 10:00–10:09 启动的早盘复核版，会读取当天 09:40–09:49 期间
+最新的同规模首版 JSON，比对两版均上榜、新上榜和掉榜的股票，并列出两次评分池大小。
+两版使用相同数据源时，还会显示共同上榜股票的名次变化（`rank_change` 为正表示上升）。
+没有可用首版时，复核版仍照常输出。代理样本不参与比对。
 
 可选加速：同花顺预筛默认优先走 Scrapling 路线（约 30 秒，
 AKShare 逐页路线约 2.7 分钟）。Scrapling 需要装在独立环境里，
@@ -55,8 +63,8 @@ export MORNING_FORCE_SCRAPLING_PYTHON="$PWD/.venv-scrapling/bin/python"
 不装 Scrapling 也能跑：预筛失败会自动回退 AKShare 逐页路线。
 运维开关 `MORNING_FORCE_NO_SCRAPLING=1` 可强制禁用 Scrapling 路线。
 
-定时运行示例（交易日 09:40 与 10:00，脚本内部不判断交易日，
-非交易日请由调度层跳过或接受无数据退出）：
+定时运行示例（调度器使用 `Asia/Shanghai` 时区，交易日 09:40 与 10:00）。
+脚本按工作日和时段标记榜单，节假日和临时休市由调度层按交易日历跳过。
 
 ```cron
 40 9 * * 1-5  cd /path/to/repo && .venv/bin/python morning_force.py --top 10
@@ -90,7 +98,8 @@ export MORNING_FORCE_SCRAPLING_PYTHON="$PWD/.venv-scrapling/bin/python"
 
 1. 主源：东方财富个股资金流排名（经 AKShare
    `stock_fund_flow_individual_rank_em`），成交额由新浪全市场行情补，
-   量比由腾讯行情批量接口补。
+   量比由腾讯行情批量接口补。个股缺少新浪成交额时，用有效的东财主力净额与
+   净占比反推，并在 JSON 的 `estimated_turnover_count` 中记录回填数量。
 2. 东财接口失败/限流时：重试 2 次（间隔递增），仍失败则自动降级：
    先用同花顺个股资金流（只有总净额）全市场预筛出候选池，
    再用腾讯 QQ Finance 资金流 API 逐只补超大单/大单/中单/小单明细
@@ -104,7 +113,10 @@ export MORNING_FORCE_SCRAPLING_PYTHON="$PWD/.venv-scrapling/bin/python"
    第一层 = 净占比(净额/成交额)前150 ∪ 净额绝对值前100 ∪ 成交额前100
    （均净额>0，去重后约 220 只）；另备第二层储备（净占比151-350名 ∪
    净额101-250名 ∪ 成交额101-250名），第一层硬过滤后评分池不足 80 只时
-   自动补抓第二层合并评分。改造前候选只有净占比前 150 只，
+   自动补抓第二层合并评分，第一层完全没有返回时也会尝试。
+   缺失或无效的分单金额会被过滤，真实零值保留。JSON 的 `tencent_batches`
+   按查询批次记录请求数、返回数、分单字段完整的有效数及比例、过滤后数量。
+   改造前候选只有净占比前 150 只，
    评分池曾小到 29 只；改造后实测评分池 125 只，全程约 2 分 14 秒。
 3. 输出中会注明实际使用的数据源与降级情况；两个源都拿不到就报错退出，
    绝不编造数据。
