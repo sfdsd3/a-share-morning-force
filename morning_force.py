@@ -3,9 +3,8 @@
 """
 A股早盘资金合力 Top10 选股
 
-每个交易日早盘（目标 10:00 前）监测全市场买卖动向，用多类资金同向程度
-（主力/超大单/大单/中单净流入 + 小单反向流出 + 量价配合）做“合力”评分，
-选出资金合力最强的 N 只股票。
+V2 按订单方向、增量持续性、资金强度、行业、量价及加速度评分。
+保留负流入观测用于识别撤退，风险单列。
 
 数据源（自动降级，绝不编造数据）：
   1) 主源：AKShare -> 东方财富个股资金流排名（stock_fund_flow_individual_rank_em）
@@ -46,6 +45,15 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 import pandas as pd
 import requests
+
+from force_model import assess, peers
+from snapshots import SnapshotStore, dashboard
+
+
+def now():
+    return datetime.now(TZ)
+
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
@@ -153,6 +161,10 @@ def fetch_sina_spot():
         "price": pd.to_numeric(df["最新价"], errors="coerce"),
         "chg_pct": pd.to_numeric(df["涨跌幅"], errors="coerce"),
         "turnover": pd.to_numeric(df["成交额"], errors="coerce"),
+        "shares": pd.to_numeric(df.get("成交量"), errors="coerce"),
+        "spot_at": now().isoformat(),
+        "sina_time": df.get("时间戳"),
+
     })
     return out
 
@@ -176,6 +188,7 @@ def fetch_em_fundflow(retries=2):
                 "mid_pct": pd.to_numeric(df["今日中单净流入-净占比"], errors="coerce"),
                 "small_pct": pd.to_numeric(df["今日小单净流入-净占比"], errors="coerce"),
             })
+            out["flow_at"] = now().isoformat()
             return out, None
         except Exception as e:
             last_err = e
@@ -206,6 +219,7 @@ def _qq_one(symbol):
 
         return {
             "code": symbol[2:],
+            "flow_at": now().isoformat(),
             "main_net": f("mainNetIn"),
             "super_net": f("superFlow"),
             "big_net": f("bigFlow"),
@@ -393,12 +407,13 @@ def fetch_tencent_fundflow(spot):
     return merged
 
 
-def apply_hard_filters(df):
+def apply_hard_filters(df, positive=True):
     """硬过滤：主板白名单 / 非ST / 主力净流入>0 / 有价 / 成交额>=3000万 / 分单占比齐全。
     返回过滤后的 df（即评分池）。主流程与自适应扩池共用，保证口径一致。"""
     df = df[df["code"].apply(board_allowed)]
     df = df[~df["name"].apply(name_bad)]
-    df = df[df["main_net"] > 0]
+    if positive:
+        df = df[df["main_net"] > 0]
     df = df[df["price"].notna() & (df["price"] > 0)]
     df = df[df["turnover"].notna() & (df["turnover"] >= MIN_TURNOVER)]
     required = [*FLOW_PCT_COLUMNS, "main_net", "chg_pct", "price", "turnover"]
@@ -426,7 +441,7 @@ def fetch_tencent_batch(spot, stage):
     return df, report
 
 
-def score_universe(df):
+def legacy_scores(df):
     df = df.copy()
     df["s_main"] = pct_rank(df["main_pct"])
     df["s_super"] = pct_rank(df["super_pct"])
@@ -454,34 +469,91 @@ def score_universe(df):
     return df
 
 
-def make_reason(row):
-    parts = []
-    if row["main_pct"] >= 10:
-        parts.append("主力净占比{:.1f}%强势吸筹".format(row["main_pct"]))
-    elif row["main_pct"] > 0:
-        parts.append("主力净占比{:.1f}%".format(row["main_pct"]))
-    if row["super_pct"] > 0 and row["big_pct"] > 0:
-        parts.append("超大单与大单同向流入")
-    elif row["super_pct"] > 0:
-        parts.append("超大单领衔流入")
-    if row["mid_pct"] > 0:
-        parts.append("中单同向共振")
-    if row["small_pct"] < 0:
-        parts.append("小单净流出、筹码向主力集中")
-    vr = row.get("volume_ratio")
-    if vr is not None and not (isinstance(vr, float) and math.isnan(vr)) and vr >= 2:
-        parts.append("量比{:.1f}放量".format(vr))
-    if row["chg_pct"] >= 9.5:
-        parts.append("已涨停/近涨停，追高风险")
-    elif row["chg_pct"] < 0 and row["main_pct"] > 0:
-        parts.append("逆势承接")
-    return "；".join(parts) if parts else "多类资金同向净流入"
+def prepare_observation(row, at, info, live):
+    """保留来源时间，无法验证时明确标记。时间偏离过大时停止区间计算。"""
+    row.update(info)
+    row.setdefault("flow_at", at.isoformat())
+    taken = datetime.fromisoformat(row["flow_at"])
+    spot = datetime.fromisoformat(row.get("spot_at") or at.isoformat())
+    row["skew_seconds"] = abs((taken - spot).total_seconds())
+    issues = []
+    if row.get("estimated"):
+        issues.append("成交额估算")
+    if row["skew_seconds"] > 90:
+        issues.append("采集错位")
+    if live:
+        if taken.date() != at.date() or (taken-at).total_seconds() > 300:
+            issues.append("资金采集超时")
+        if row.get("sina_time"):
+            try:
+                stamp = datetime.fromisoformat(f'{at.date()}T{row["sina_time"]}')
+                stamp = stamp.replace(tzinfo=TZ)
+                if abs((stamp-taken).total_seconds()) > 120:
+                    issues.append("新浪行情滞后")
+            except ValueError:
+                issues.append("新浪时间未知")
+        qt = row.get("tencent_quote_at")
+        if qt and abs((datetime.fromisoformat(qt)-taken).total_seconds()) > 120:
+            row["volume_ratio"] = None
+            row["volume_stale"] = True
+    if abs(row["main_pct"]-row["super_pct"]-row["big_pct"]) > .2:
+        issues.append("分单不符")
+    if abs(row["main_net"]) > row["turnover"] or abs(row["main_pct"]) > 100:
+        issues.append("净额异常")
+    shares = row.get("shares")
+    vwap = row["turnover"]/shares if shares and shares > 0 else None
+    row["vwap"] = vwap if vwap and .7 < vwap/row["price"] < 1.3 else None
+    row["usable"] = not issues
+    row["quality"] = "、".join(issues) or "采集时间"
+    if row.get("volume_stale"):
+        row["quality"] += "、量比过期"
+
+
+def load_universe(path):
+    if not path:
+        return {}
+    data = pd.read_csv(path, dtype={"code": str}, encoding="utf-8-sig")
+    if data["code"].duplicated().any() or not data["code"].str.fullmatch(r"[0-9]{6}").all():
+        raise ValueError("行业表需要唯一的六位 code")
+    result = {}
+    for r in data.to_dict("records"):
+        info = {}
+        if pd.notna(r.get("sector")):
+            info["sector"] = str(r["sector"])
+        if pd.notna(r.get("float_cap")):
+            cap = float(r["float_cap"])
+            if math.isfinite(cap) and cap > 0:
+                info["float_cap"] = cap
+        result[r["code"]] = info
+    return result
+
+
+def score_snapshot(frame, at, source, mode, store, info, quote_times):
+    history, prior = store.history(at, source, mode)
+    rows = frame.astype(object).where(frame.notna(), None).to_dict("records")
+    for r in rows:
+        r["tencent_quote_at"] = quote_times.get(r["code"])
+        prepare_observation(r, at, info.get(r["code"], {}), mode.endswith("_live"))
+    # 腾讯经过净流入预筛，会高估行业广度，不对该子集计算共振。
+    sector = peers(rows) if source == "em" else {}
+    for r in rows:
+        code = r["code"]
+        r.update(assess(r, [h.get(code) for h in history], sector.get(code), prior.get(code, [])))
+        # 保留东财反推成交额的静态观察能力，禁止用估算值计算增量。
+        r["eligible"] = r["main_net"] > 0 and (r["usable"] or r["quality"] == "成交额估算")
+    pool = [r for r in rows if r["eligible"]]
+    if pool:
+        old = legacy_scores(pd.DataFrame(pool))
+        for r, legacy, pct in zip(pool, old["force_score"], old["s_main"]):
+            r.update(legacy_score=legacy, relative_pct=pct)
+    pool.sort(key=lambda r: (-r["force_score"], r["code"]))
+    return rows, pool
 
 
 def turnover_with_estimates(df, notes):
     try:
         spot = fetch_sina_spot()
-        df = df.merge(spot[["code", "turnover"]], on="code", how="left")
+        df = df.merge(spot.reindex(columns=["code", "turnover", "shares", "spot_at", "sina_time"]), on="code", how="left")
     except Exception as e:
         notes.append(f"新浪行情补成交额失败（{type(e).__name__}）")
         df = df.assign(turnover=math.nan)
@@ -491,19 +563,24 @@ def turnover_with_estimates(df, notes):
     estimate = df["main_net"] / (df["main_pct"].where(valid_ratio) / 100.0)
     fill = missing & estimate.gt(0) & estimate.map(math.isfinite)
     df["turnover"] = df["turnover"].mask(missing).where(~fill, estimate)
+    df["estimated"] = fill
     count = int(fill.sum())
     if count:
         notes.append(f"按东财主力净额 / 净占比反推成交额 {count} 只")
     return df, count
 
 
-def compare_morning_reports(started_at, source_label, pool_size, top_limit, records):
+def compare_morning_reports(started_at, source_label, pool_size, top_limit, records, strong_only=False):
     """读取当天最新的 09:40 首版，并与 10:00 复核版比对。"""
     date = started_at.strftime("%Y%m%d")
     paths = sorted(Path(OUTPUT_DIR).glob(f"top10_{date}_094[0-9].json"), reverse=True)
+    # 五分钟采样时优先 09:40，避免误取 09:45。
+    paths.sort(key=lambda p: p.stem[-4:])
     for path in paths:
         try:
             previous = json.loads(path.read_text(encoding="utf-8"))
+            if previous.get("strong_only", False) != strong_only:
+                continue
             if previous["mode"] != "morning_live" or previous.get("top_limit", top_limit) != top_limit:
                 continue
             previous_start = datetime.fromisoformat(
@@ -526,7 +603,7 @@ def compare_morning_reports(started_at, source_label, pool_size, top_limit, reco
     else:
         return None
 
-    same_source = previous_source == source_label
+    same_source = previous_source == source_label and previous.get("model") == "v2"
     current_codes = {row["code"] for row in records}
     retained, added = [], []
     for row in records:
@@ -562,11 +639,15 @@ def main():
     ap.add_argument("--proxy", action="store_true",
                     help="代理样本模式（如收盘后用全天数据验证管道），输出明确标注")
     ap.add_argument("--source", choices=["auto", "em", "tencent"], default="auto")
+    ap.add_argument("--strong-only", action="store_true", help="只列确认强合力，允许空榜")
+    ap.add_argument("--universe", help="行业和流通市值 CSV，code,sector,float_cap")
     args = ap.parse_args()
+    info = load_universe(args.universe)
+    store = SnapshotStore(OUTPUT_DIR)
     if args.top < 1:
         ap.error("--top 必须大于 0")
 
-    started_at = datetime.now(TZ)
+    started_at = now()
     notes = []
     tencent_batches = []
     estimated_turnover_count = 0
@@ -585,12 +666,6 @@ def main():
                 return 1
 
     if df is None:
-        try:
-            spot = fetch_sina_spot()
-        except Exception as e:
-            print("ERROR: 新浪行情也不可用（{}），无法运行，未编造数据。".format(e), file=sys.stderr)
-            return 1
-        spot = spot[spot["code"].apply(board_allowed)]
         # 降级路线 A：同花顺全市场总净额预筛候选池 -> 腾讯逐只补分单明细
         # （腾讯接口经当前网络单请求延迟高，全市场逐只不可行，必须先预筛）
         tier1, tier2 = None, []
@@ -599,7 +674,16 @@ def main():
             notes.append("降级路线：同花顺多维并集预筛（净占比前150∪净额前100∪成交额前100，总净额口径，预筛路线：{}）第一层候选 {} 只，再用腾讯资金流逐只补超大/大/中/小单明细".format(LAST_PRESCREEN_ROUTE or "未知", len(tier1)))
         except Exception as e:
             notes.append("同花顺预筛失败（{}），改走腾讯直查（按成交额取前 400 只）".format(type(e).__name__))
+        try:
+            spot = fetch_sina_spot()
+        except Exception as e:
+            print(f"ERROR: 新浪行情不可用（{e}）", file=sys.stderr)
+            return 1
+        spot = spot[spot["code"].apply(board_allowed)]
+        watch = store.watch(started_at) if not args.proxy and started_at.hour < 12 else set()
         if tier1:
+            tier1 = sorted(set(tier1) | watch)
+            tier2 = sorted(set(tier2) - watch)
             df, report = fetch_tencent_batch(spot[spot["code"].isin(tier1)], "tier1")
             tencent_batches.append(report)
             pool_now = report["pool_size"]
@@ -613,32 +697,23 @@ def main():
                         [df, df2], ignore_index=True).drop_duplicates(subset=["code"])
         else:
             df, report = fetch_tencent_batch(
-                spot.sort_values("turnover", ascending=False).head(400), "direct")
+                spot[spot["code"].isin(watch | set(spot.nlargest(400, "turnover")["code"]))], "direct")
             tencent_batches.append(report)
         if df is None or len(df) == 0:
             print("ERROR: 腾讯资金流备用源也未取到数据，未编造数据，退出。", file=sys.stderr)
             return 1
         source_label = "腾讯QQ Finance资金流（备用源）+ 新浪行情" + ("（候选池经同花顺预筛）" if tier1 else "")
-        df = df[["code", "name", "price", "chg_pct", "turnover",
-                 "main_net", "main_pct", "super_pct", "big_pct", "mid_pct", "small_pct"]]
 
+    source = "em" if not tencent_batches else "tencent"
     universe_size = len(df)
-
-    df = apply_hard_filters(df)
-    if len(df) == 0:
-        print("过滤后无符合条件的股票（可能非交易时段或数据未更新），未编造数据。")
-        return 0
-
-    vr, quote_times = fetch_volume_ratio(df["code"].tolist())
+    df = apply_hard_filters(df, positive=False).drop_duplicates("code").copy()
+    if df.empty:
+        print("过滤后无有效行情，未生成快照。")
+        return 1
+    vr, quote_times = fetch_volume_ratio(df.loc[df["main_net"] > 0, "code"].tolist())
     df["volume_ratio"] = df["code"].map(vr)
     if df["volume_ratio"].isna().all():
-        notes.append("量比未取到，量价分仅用成交额百分位")
-
-    df = score_universe(df)
-    pool_size = len(df)
-    df = df.sort_values("force_score", ascending=False).head(args.top).reset_index(drop=True)
-    df["rank"] = df.index + 1
-    df["reason"] = df.apply(make_reason, axis=1)
+        notes.append("量比缺失，量价项使用其余有效指标")
 
     start_time = started_at.time()
     mode, mode_label = "outside_session", "【常规交易时段外采集】"
@@ -650,47 +725,39 @@ def main():
     if args.proxy:
         mode, mode_label = "proxy_full_day", f"【代理样本 PROXY】{mode_label}"
 
+    rows, pool = score_snapshot(df, started_at, source, mode, store, info, quote_times)
+    pool_size = len(pool)
+    strong = [r for r in pool if r["confirmed"]]
+    withdrawals = [r for r in rows if r["withdrawal"]]
+    records = [dict(r, rank=i) for i, r in enumerate(
+        (strong if args.strong_only else pool)[:args.top], 1)]
+    store.save(started_at, source, mode, rows, records)
+    if not any(r["sector_score"] is not None for r in rows):
+        notes.append("无可比行业样本，板块项按中性分处理")
+    notes.append(f"不参与区间计算 {sum(not r['usable'] for r in rows)} 只，"
+                 f"确认强合力 {len(strong)} 只，资金撤退 {len(withdrawals)} 只")
     print("# A股资金合力 Top{} {}".format(args.top, mode_label))
     print("- 开始时间：{}".format(started_at.isoformat(timespec="seconds")))
     print("- 数据源：{}".format(source_label))
-    print("- 样本：全市场 {} 只 -> 硬过滤（主板/非ST/主力净流入>0/成交额≥3000万）后评分池 {} 只，取前 {}".format(universe_size, pool_size, args.top))
+    print("- 样本：采集返回 {} 只 -> 硬过滤（主板/非ST/主力净流入>0/成交额≥3000万）后评分池 {} 只，取前 {}".format(universe_size, pool_size, args.top))
     for n in notes:
         print("- 降级/备注：{}".format(n))
     print()
-    print("| 排名 | 代码 | 名称 | 现价 | 涨幅% | 主力净流入(亿) | 主力净占比% | 超大单% | 大单% | 中单% | 小单% | 量比 | 成交额(亿) | 合力分 | 入选理由 |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
-    for _, r in df.iterrows():
-        vr_txt = "{:.2f}".format(r["volume_ratio"]) if pd.notna(r["volume_ratio"]) else "-"
-        print("| {} | {} | {} | {:.2f} | {:+.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {} | {:.2f} | {:.1f} | {} |".format(
-            int(r["rank"]), r["code"], r["name"], r["price"], r["chg_pct"],
-            r["main_net"] / 1e8, r["main_pct"], r["super_pct"], r["big_pct"],
-            r["mid_pct"], r["small_pct"], vr_txt, r["turnover"] / 1e8,
-            r["force_score"], r["reason"]))
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    print("|排名|代码|名称|合力分|一致性|近5分钟净额(万)|状态|")
+    print("|---|---|---|---|---|---|---|")
+    for r in records:
+        net = r["net_5m"]
+        delta = "-" if net is None else f"{net/10000:+.1f}"
+        print(f"|{r['rank']}|{r['code']}|{r['name']}|{r['force_score']}|"
+              f"{r['consistency']:.1f}|{delta}|{r['reason']}|")
+    for r in withdrawals:
+        print(f"- 撤退提醒 {r['code']} {r['name']}，峰值回撤 {r['drawdown_pct']:.1f}%")
     stamp = started_at.strftime("%Y%m%d_%H%M")
-    records = []
-    for _, r in df.iterrows():
-        records.append({
-            "rank": int(r["rank"]),
-            "code": str(r["code"]),
-            "name": str(r["name"]),
-            "price": None if pd.isna(r["price"]) else float(r["price"]),
-            "chg_pct": float(r["chg_pct"]),
-            "main_net": float(r["main_net"]),
-            "main_pct": float(r["main_pct"]),
-            "super_pct": float(r["super_pct"]),
-            "big_pct": float(r["big_pct"]),
-            "mid_pct": float(r["mid_pct"]),
-            "small_pct": float(r["small_pct"]),
-            "volume_ratio": None if pd.isna(r["volume_ratio"]) else float(r["volume_ratio"]),
-            "tencent_quote_at": quote_times.get(r["code"]),
-            "turnover": float(r["turnover"]),
-            "force_score": float(r["force_score"]),
-            "reason": str(r["reason"]),
-        })
+    if args.proxy:
+        stamp += "_proxy"
     comparison = None
     if mode == "morning_live" and clock_time(10) <= start_time < clock_time(10, 10):
-        comparison = compare_morning_reports(started_at, source_label, pool_size, args.top, records)
+        comparison = compare_morning_reports(started_at, source_label, pool_size, args.top, records, args.strong_only)
         print("\n## 早盘复核")
         if comparison is None:
             print("当天 09:40 首版缺失，无法比对。")
@@ -699,7 +766,7 @@ def main():
                   f"复核版 {pool_size} 只")
             print(f"- 首版数据源：{comparison['previous_data_source']}")
             if not comparison["same_source"]:
-                print("- 两版数据源不同，仅比较上榜名单。")
+                print("- 两版数据源或模型不同，仅比较上榜名单。")
             for label, key in (("两版均上榜", "retained"), ("新上榜", "added"), ("掉榜", "dropped")):
                 stocks = []
                 for stock in comparison[key]:
@@ -710,7 +777,7 @@ def main():
                 print(f"- {label}：{'、'.join(stocks) or '无'}")
 
     print("\n> 免费资金流为按成交单大小分类的估算，非真实机构账户；仅供参考，不是投资建议。")
-    generated_at = datetime.now(TZ).isoformat(timespec="seconds")
+    generated_at = now().isoformat(timespec="seconds")
     print(f"- 榜单生成时间：{generated_at}")
     meta = {
         "started_at": started_at.isoformat(timespec="seconds"),
@@ -724,11 +791,20 @@ def main():
         "estimated_turnover_count": estimated_turnover_count,
         "tencent_batches": tencent_batches,
         "comparison": comparison,
+        "model": "v2",
+        "strong_only": args.strong_only,
+        "strong": strong,
+        "withdrawals": withdrawals,
         "top": records,
     }
     csv_path = os.path.join(OUTPUT_DIR, "top10_{}.csv".format(stamp))
     json_path = os.path.join(OUTPUT_DIR, "top10_{}.json".format(stamp))
-    pd.DataFrame(records).to_csv(csv_path, index=False, encoding="utf-8-sig")
+    report = pd.DataFrame(records) if records else pd.DataFrame(columns=["rank", *rows[0]])
+    for col in ("legacy_score", "relative_pct"):
+        if col not in report:
+            report[col] = [r[col] for r in records]
+    report.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    dashboard(Path(OUTPUT_DIR) / ("proxy.html" if args.proxy else "latest.html"), meta)
     # 复核进程只读取已写完的 JSON，避免并行执行时读到半份首版。
     fd, temp_path = tempfile.mkstemp(dir=OUTPUT_DIR, suffix=".tmp")
     try:
