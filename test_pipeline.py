@@ -112,3 +112,33 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(any(r["confirmed"] for r in rows))
         self.assertGreater(next(r["force_score"] for r in rows if r["code"] == "000692"),
                            next(r["force_score"] for r in rows if r["code"] == "600064"))
+    def test_gap_resets_and_turnover_reversal(self):
+        self.run_day(0, 15)
+        self.run_day(1, 18)
+        current = self.run_day(3, 8)["top"][0]
+        self.assertFalse(current["withdrawal"])
+        self.assertEqual(current["windows"], 0)
+
+    def test_stale_source_and_invalid_splits(self):
+        for kw in [dict(sina_time="09:30:00"), dict(big_pct=45), dict(estimated=True)]:
+            r = point(0, 15, **kw)
+            app.prepare_observation(r, START, {}, True)
+            self.assertFalse(r["usable"])
+
+    def test_missing_spot_can_only_rank_statically(self):
+        with patch.object(app, "fetch_sina_spot", side_effect=TimeoutError):
+            f, count = app.turnover_with_estimates(pd.DataFrame([point(0, 15)]), [])
+        self.assertEqual(count, 1)
+        rows, pool = app.score_snapshot(f, START, "em", "morning_live",
+                                       SnapshotStore(self.root), {}, {})
+        self.assertEqual(len(pool), 1)
+        self.assertFalse(rows[0]["usable"])
+        self.assertFalse(rows[0]["confirmed"])
+
+    def test_repeated_tracking_when_stock_drops(self):
+        store = SnapshotStore(self.root)
+        first = point(0, 15)
+        store.save(START, "tencent", "morning_live", [first], [first])
+        store.save(START+timedelta(minutes=5), "tencent", "morning_live",
+                   [point(1, 16)], [])
+        self.assertIn("600001", store.watch(START+timedelta(minutes=10)))

@@ -4,6 +4,7 @@ import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from html import escape
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -43,14 +44,15 @@ class SnapshotStore:
 
     def watch(self, at):
         with closing(sqlite3.connect(self.path)) as db:
-            data = db.execute("""SELECT payload FROM snapshots WHERE day=? AND minute<?
-                AND mode='morning_live' ORDER BY minute DESC LIMIT 1""",
-                (at.date().isoformat(), at.strftime("%H:%M"))).fetchone()
-        if not data:
-            return set()
-        snapshot = json.loads(data[0])
-        return set(snapshot["top"]) | {r["code"] for r in snapshot["rows"]
-                                       if r.get("confirmed") or r.get("trend") == "区间流出"}
+            tracked = set()
+            for data, in db.execute("""SELECT payload FROM snapshots WHERE day=? AND minute<?
+                    AND minute>=? AND mode='morning_live'""",
+                    (at.date().isoformat(), at.strftime("%H:%M"),
+                     (at-timedelta(minutes=30)).strftime("%H:%M"))):
+                snapshot = json.loads(data)
+                tracked.update(snapshot["top"])
+                tracked.update(r["code"] for r in snapshot["rows"] if r.get("confirmed"))
+            return tracked
 
     def runs(self):
         with closing(sqlite3.connect(self.path)) as db:

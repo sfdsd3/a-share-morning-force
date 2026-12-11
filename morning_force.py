@@ -479,10 +479,10 @@ def prepare_observation(row, at, info, live):
     issues = []
     if row.get("estimated"):
         issues.append("成交额估算")
-    if row["skew_seconds"] > 90:
+    if row.get("spot_at") and row["skew_seconds"] > 90:
         issues.append("采集错位")
     if live:
-        if taken.date() != at.date() or (taken-at).total_seconds() > 300:
+        if taken.date() != at.date() or not 0 <= (taken-at).total_seconds() <= 300:
             issues.append("资金采集超时")
         if row.get("sina_time"):
             try:
@@ -503,6 +503,7 @@ def prepare_observation(row, at, info, live):
     shares = row.get("shares")
     vwap = row["turnover"]/shares if shares and shares > 0 else None
     row["vwap"] = vwap if vwap and .7 < vwap/row["price"] < 1.3 else None
+    row["static_only"] = issues == ["成交额估算"]
     row["usable"] = not issues
     row["quality"] = "、".join(issues) or "采集时间"
     if row.get("volume_stale"):
@@ -513,7 +514,8 @@ def load_universe(path):
     if not path:
         return {}
     data = pd.read_csv(path, dtype={"code": str}, encoding="utf-8-sig")
-    if data["code"].duplicated().any() or not data["code"].str.fullmatch(r"[0-9]{6}").all():
+    if (data["code"].isna().any() or data["code"].duplicated().any()
+            or not data["code"].str.fullmatch(r"[0-9]{6}").all()):
         raise ValueError("行业表需要唯一的六位 code")
     result = {}
     for r in data.to_dict("records"):
@@ -540,7 +542,7 @@ def score_snapshot(frame, at, source, mode, store, info, quote_times):
         code = r["code"]
         r.update(assess(r, [h.get(code) for h in history], sector.get(code), prior.get(code, [])))
         # 保留东财反推成交额的静态观察能力，禁止用估算值计算增量。
-        r["eligible"] = r["main_net"] > 0 and (r["usable"] or r["quality"] == "成交额估算")
+        r["eligible"] = r["main_net"] > 0 and (r["usable"] or r["static_only"])
     pool = [r for r in rows if r["eligible"]]
     if pool:
         old = legacy_scores(pd.DataFrame(pool))
@@ -642,7 +644,8 @@ def main():
     ap.add_argument("--strong-only", action="store_true", help="只列确认强合力，允许空榜")
     ap.add_argument("--universe", help="行业和流通市值 CSV，code,sector,float_cap")
     args = ap.parse_args()
-    info = load_universe(args.universe)
+    cache = Path(OUTPUT_DIR)/"industries.csv"
+    info = load_universe(args.universe or (cache if cache.is_file() else None))
     store = SnapshotStore(OUTPUT_DIR)
     if args.top < 1:
         ap.error("--top 必须大于 0")
@@ -732,6 +735,15 @@ def main():
     records = [dict(r, rank=i) for i, r in enumerate(
         (strong if args.strong_only else pool)[:args.top], 1)]
     store.save(started_at, source, mode, rows, records)
+    valid = [r for r in rows if r["usable"]]
+    breadth = None
+    if valid and source == "em":
+        breadth = dict(sample_size=len(valid),
+                       positive_pct=100*sum(r["main_net"] > 0 for r in valid)/len(valid),
+                       rising_pct=100*sum(r["chg_pct"] > 0 for r in valid)/len(valid),
+                       net_pct=100*sum(r["main_net"] for r in valid)/sum(r["turnover"] for r in valid))
+        notes.append(f"有效主板样本净流入家数占比 {breadth['positive_pct']:.1f}%，"
+                     f"上涨家数占比 {breadth['rising_pct']:.1f}%")
     if not any(r["sector_score"] is not None for r in rows):
         notes.append("无可比行业样本，板块项按中性分处理")
     notes.append(f"不参与区间计算 {sum(not r['usable'] for r in rows)} 只，"
@@ -792,6 +804,7 @@ def main():
         "tencent_batches": tencent_batches,
         "comparison": comparison,
         "model": "v2",
+        "market_breadth": breadth,
         "strong_only": args.strong_only,
         "strong": strong,
         "withdrawals": withdrawals,
