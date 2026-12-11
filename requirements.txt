@@ -2,9 +2,10 @@
 akshare>=1.14
 pandas>=2.0
 requests>=2.31
+numpy>=1.24
+tzdata>=2024.1
 
 # 可选加速（装在独立 venv 里，不要装进主环境）：
 #   scrapling[fetchers]==0.5.2
 # 安装后用环境变量 MORNING_FORCE_SCRAPLING_PYTHON 指向该 venv 的 python；
 # 不装则同花顺预筛自动回退 AKShare 逐页路线，功能不受影响。
-tzdata>=2024.1
