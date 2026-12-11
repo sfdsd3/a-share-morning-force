@@ -1,0 +1,12 @@
+# 运行输出与本地文件，不入仓库
+outputs/
+__pycache__/
+*.pyc
+*.bak-*
+.venv/
+.venv-*/
+.env
+
+# 本地试验脚本（已归档，结论见 docs/scrapling-eval.md）
+scrapling_*_test.py
+scrapling-eval.md
