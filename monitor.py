@@ -1,12 +1,15 @@
 """单日早盘采集入口。节假日由外部交易日调度器跳过。"""
 import argparse
+import hashlib
+import ssl
+import requests
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
 import time
-from urllib.request import urlopen
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -37,22 +40,68 @@ def industries(data, day):
                              updated=data.loc[valid, "更新日期"]))
 
 
-def refresh(path, local=None):
+def download_sw():
     url = "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls"
-    if local:
-        content = local.read_bytes()
-    else:
-        with urlopen(url, timeout=30) as response:
-            content = response.read()
-    data = pd.read_excel(BytesIO(content), dtype={"股票代码": str, "行业代码": str})
-    table = industries(data, now().date())
-    if table.empty:
-        raise ValueError("未取得有效申万分类，保留原缓存")
+    headers = {"User-Agent":"Mozilla/5.0", "Referer":"https://www.swsresearch.com/"}
+    try:
+        response = requests.get(url, headers=headers, timeout=20)
+    except requests.exceptions.SSLError:
+        # 仅在本站证书链缺少中间证书时补齐，仍由受信任根验证。
+        issuer = requests.get("https://cacerts.digicert.com/GeoTrustG2TLSCNRSA4096SHA2562022CA1.crt", timeout=10)
+        issuer.raise_for_status()
+        if hashlib.sha256(issuer.content).hexdigest() != "05dc9edc0fddfa975a1432ef806ec780078b5362ad45af76db15c907630db25d":
+            raise ValueError("申万中间证书指纹已变化")
+        with TemporaryDirectory() as folder:
+            bundle = Path(folder)/"sw.pem"
+            roots = Path(requests.certs.where()).read_bytes()
+            bundle.write_bytes(roots+b"\n"+ssl.DER_cert_to_PEM_cert(issuer.content).encode("ascii"))
+            response = requests.get(url, headers=headers, verify=str(bundle), timeout=30)
+    response.raise_for_status()
+    return response.content
+
+
+def component_table():
+    import akshare as ak
+    groups = ak.index_first_info_sw().drop_duplicates("行业代码")
+    if len(groups) < 31:
+        raise ValueError("申万一级行业清单不完整")
+    parts = []
+    for _, group in groups.iterrows():
+        time.sleep(3)
+        try:
+            frame = ak.index_third_cons_sw(symbol=group["行业代码"])
+        except ValueError as exc:
+            raise ValueError(f"{group['行业名称']} 成分表未返回，稍后再刷新") from exc
+        codes = frame["股票代码"].astype(str).str.extract(r"^(\d{6})(?:\.(?:SH|SZ|BJ))?$", expand=False)
+        codes = codes.dropna().drop_duplicates()
+        if len(codes) < max(1, .9*int(group["成份个数"])):
+            raise ValueError(f"{group['行业名称']} 成分股覆盖不足")
+        parts.append(pd.DataFrame(dict(code=codes,sector=group["行业名称"],
+                                       fetched=now().date(),source="乐咕乐股申万一级成分")))
+    table = pd.concat(parts,ignore_index=True)
+    if table.code.duplicated().any() or len(table)<4000:
+        raise ValueError("申万成分股存在重复归属或总量异常")
+    return table
+
+
+def refresh(path, local=None):
+    try:
+        content = local.read_bytes() if local else download_sw()
+        data = pd.read_excel(BytesIO(content), dtype={"股票代码": str, "行业代码": str})
+        table = industries(data, now().date())
+        if table.empty or (not local and (len(table)<4000 or table.sector.nunique()<31)):
+            raise ValueError("申万分类覆盖不足")
+        print(f"申万原表最新更新日期 {table.updated.max()}")
+    except (OSError, ValueError, KeyError) as exc:
+        if local or path.exists():
+            raise
+        print(f"申万原表暂不可用（{exc}），改用乐咕乐股申万一级行业成分")
+        table = component_table()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     table.to_csv(tmp, index=False, encoding="utf-8-sig")
     tmp.replace(path)
-    print(f"缓存 {len(table)} 只股票的行业分类，最新更新日期 {table.updated.max()}，路径 {path}")
+    print(f"缓存 {len(table)} 只股票，覆盖 {table.sector.nunique()} 个行业，路径 {path}")
 
 
 def alert(message):

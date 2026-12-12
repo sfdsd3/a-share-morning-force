@@ -174,6 +174,13 @@ def fetch_sina_spot():
 def fetch_em_fundflow(retries=2):
     """东方财富个股资金流排名，失败重试 retries 次。返回 (df, err)。"""
     import akshare as ak
+    cooldown = Path(OUTPUT_DIR)/"eastmoney.retry"
+    try:
+        until = float(cooldown.read_text("ascii"))
+        if time.time() < until:
+            return None, ak.RateLimitError(f"冷却至 {datetime.fromtimestamp(until, TZ):%H:%M:%S}")
+    except (OSError, ValueError):
+        pass
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -194,6 +201,10 @@ def fetch_em_fundflow(retries=2):
                 out[key+"_net"] = pd.to_numeric(df[f"今日{label}净流入-净额"], errors="coerce")
             out["flow_at"] = now().isoformat()
             return out, None
+        except ak.RateLimitError as exc:
+            cooldown.parent.mkdir(parents=True, exist_ok=True)
+            cooldown.write_text(str(time.time()+45*60), encoding="ascii")
+            return None, exc
         except Exception as e:
             last_err = e
             if attempt < retries:
@@ -674,9 +685,10 @@ def main():
             source_label = "东方财富资金流排名（AKShare）"
             df, estimated_turnover_count = turnover_with_estimates(em_df, notes, context)
         else:
-            notes.append("东方财富资金流接口失败/限流（{}），已自动降级到腾讯资金流".format(type(err).__name__ if err else "empty"))
+            reason = f"{type(err).__name__} {str(err)[:120]}" if err else "empty"
+            notes.append(f"东财不可用（{reason}），自动模式使用腾讯资金流")
             if args.source == "em":
-                print("ERROR: 指定 --source em 但东财接口不可用，未编造数据，退出。", file=sys.stderr)
+                print(f"ERROR: 东财不可用 {reason}", file=sys.stderr)
                 return 1
 
     if df is None:
