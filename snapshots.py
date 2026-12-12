@@ -18,8 +18,8 @@ class SnapshotStore:
                 day TEXT, minute TEXT, source TEXT, mode TEXT, started TEXT, payload TEXT,
                 PRIMARY KEY(day, minute, source, mode))""")
 
-    def save(self, at, source, mode, rows, top):
-        data = json.dumps(dict(rows=rows, top=[r["code"] for r in top]),
+    def save(self, at, source, mode, rows, top, **meta):
+        data = json.dumps(dict(rows=rows, top=[r["code"] for r in top], **meta),
                           allow_nan=False, ensure_ascii=False, separators=(",", ":"))
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?,?)",
@@ -51,8 +51,25 @@ class SnapshotStore:
                      (at-timedelta(minutes=30)).strftime("%H:%M"))):
                 snapshot = json.loads(data)
                 tracked.update(snapshot["top"])
-                tracked.update(r["code"] for r in snapshot["rows"] if r.get("confirmed"))
+                tracked.update(r["code"] for r in snapshot["rows"] if r.get("confirmed") or r.get("withdrawal"))
             return tracked
+
+    def panel(self, at, source):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("""SELECT payload FROM snapshots WHERE day=? AND source=?
+                AND mode='morning_live' AND minute<? ORDER BY minute LIMIT 1""",
+                (at.date().isoformat(), source, at.strftime("%H:%M"))).fetchone()
+        if not row:
+            return set()
+        return {r["code"] for r in json.loads(row[0])["rows"] if r["usable"]}
+
+    def market_history(self, at, source):
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("""SELECT day,minute,json_extract(payload,'$.market') FROM snapshots
+                WHERE source=? AND mode='morning_live' AND
+                ((day=? AND minute<?) OR (day<? AND minute=?)) ORDER BY day DESC,minute DESC LIMIT 25""",
+                (source,at.date().isoformat(),at.strftime("%H:%M"),at.date().isoformat(),at.strftime("%H:%M")))
+            return [(day, minute, json.loads(market)) for day,minute,market in rows if market]
 
     def runs(self):
         with closing(sqlite3.connect(self.path)) as db:

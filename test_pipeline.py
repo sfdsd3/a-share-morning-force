@@ -26,6 +26,8 @@ class PipelineTests(unittest.TestCase):
         row = point(i, net)
         row["super_pct"] = row["big_pct"] = row["main_pct"]/2
         row["small_pct"] = -row["main_pct"]-1
+        row.update(super_net=net*5e5, big_net=net*5e5, mid_net=row["turnover"]*.01,
+                   small_net=-net*1e6-row["turnover"]*.01)
         frame = pd.DataFrame([row]).drop(columns=["turnover", "vwap", "volume_ratio"])
         spot = pd.DataFrame([{**row, "shares": row["turnover"]/9.9,
                               "spot_at": at.isoformat()}])

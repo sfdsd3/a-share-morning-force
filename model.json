@@ -1,0 +1,10 @@
+{
+  "weights": {"consistency":25,"persistence":20,"strength":25,"sector_score":10,"support":10,"acceleration":5,"stability":5},
+  "noise_pct": 0.5,
+  "min_interval_pct": 2,
+  "full_interval_pct": 20,
+  "confirm_score": 70,
+  "min_main_pct": 5,
+  "exit_pct": 20,
+  "recovery_fraction": 0.5
+}

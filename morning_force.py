@@ -46,6 +46,7 @@ TZ = ZoneInfo("Asia/Shanghai")
 import pandas as pd
 import requests
 
+from market import summary, external_market, enrich
 from force_model import assess, peers
 from snapshots import SnapshotStore, dashboard
 
@@ -188,6 +189,8 @@ def fetch_em_fundflow(retries=2):
                 "mid_pct": pd.to_numeric(df["今日中单净流入-净占比"], errors="coerce"),
                 "small_pct": pd.to_numeric(df["今日小单净流入-净占比"], errors="coerce"),
             })
+            for key, label in zip(("super","big","mid","small"), ("超大单","大单","中单","小单")):
+                out[key+"_net"] = pd.to_numeric(df[f"今日{label}净流入-净额"], errors="coerce")
             out["flow_at"] = now().isoformat()
             return out, None
         except Exception as e:
@@ -552,9 +555,11 @@ def score_snapshot(frame, at, source, mode, store, info, quote_times):
     return rows, pool
 
 
-def turnover_with_estimates(df, notes):
+def turnover_with_estimates(df, notes, context=None):
     try:
         spot = fetch_sina_spot()
+        if context is not None:
+            context["spot"] = spot
         df = df.merge(spot.reindex(columns=["code", "turnover", "shares", "spot_at", "sina_time"]), on="code", how="left")
     except Exception as e:
         notes.append(f"新浪行情补成交额失败（{type(e).__name__}）")
@@ -605,7 +610,7 @@ def compare_morning_reports(started_at, source_label, pool_size, top_limit, reco
     else:
         return None
 
-    same_source = previous_source == source_label and previous.get("model") == "v2"
+    same_source = previous_source == source_label and previous.get("model") == "v3"
     current_codes = {row["code"] for row in records}
     retained, added = [], []
     for row in records:
@@ -643,6 +648,7 @@ def main():
     ap.add_argument("--source", choices=["auto", "em", "tencent"], default="auto")
     ap.add_argument("--strong-only", action="store_true", help="只列确认强合力，允许空榜")
     ap.add_argument("--universe", help="行业和流通市值 CSV，code,sector,float_cap")
+    ap.add_argument("--market", action="store_true", help="同时读取行业、概念和指数")
     args = ap.parse_args()
     cache = Path(OUTPUT_DIR)/"industries.csv"
     info = load_universe(args.universe or (cache if cache.is_file() else None))
@@ -651,6 +657,7 @@ def main():
         ap.error("--top 必须大于 0")
 
     started_at = now()
+    context = {}
     notes = []
     tencent_batches = []
     estimated_turnover_count = 0
@@ -661,7 +668,7 @@ def main():
         em_df, err = fetch_em_fundflow(retries=2)
         if em_df is not None and len(em_df) > 0:
             source_label = "东方财富资金流排名（AKShare）"
-            df, estimated_turnover_count = turnover_with_estimates(em_df, notes)
+            df, estimated_turnover_count = turnover_with_estimates(em_df, notes, context)
         else:
             notes.append("东方财富资金流接口失败/限流（{}），已自动降级到腾讯资金流".format(type(err).__name__ if err else "empty"))
             if args.source == "em":
@@ -682,8 +689,11 @@ def main():
         except Exception as e:
             print(f"ERROR: 新浪行情不可用（{e}）", file=sys.stderr)
             return 1
+        context["spot"] = spot
         spot = spot[spot["code"].apply(board_allowed)]
         watch = store.watch(started_at) if not args.proxy and started_at.hour < 12 else set()
+        if not args.proxy and started_at.hour < 12:
+            watch.update(store.panel(started_at, "tencent"))
         if tier1:
             tier1 = sorted(set(tier1) | watch)
             tier2 = sorted(set(tier2) - watch)
@@ -734,7 +744,16 @@ def main():
     withdrawals = [r for r in rows if r["withdrawal"]]
     records = [dict(r, rank=i) for i, r in enumerate(
         (strong if args.strong_only else pool)[:args.top], 1)]
-    store.save(started_at, source, mode, rows, records)
+    market = summary(context.get("spot"), info)
+    market["strong_count"] = len(strong)
+    if args.market:
+        market.update(external_market(notes))
+    if mode == "morning_live":
+        enrich(market, store.market_history(started_at, source), started_at)
+    if rows and sum(r["usable"] for r in rows)/len(rows) < .8:
+        notes.append("告警：可用于增量计算的样本不足 80%")
+    if tencent_batches and any((b["valid_response_rate"] or 0) < .8 for b in tencent_batches):
+        notes.append("告警：腾讯分单有效返回率低于 80%")
     valid = [r for r in rows if r["usable"]]
     breadth = None
     if valid and source == "em":
@@ -763,7 +782,8 @@ def main():
         print(f"|{r['rank']}|{r['code']}|{r['name']}|{r['force_score']}|"
               f"{r['consistency']:.1f}|{delta}|{r['reason']}|")
     for r in withdrawals:
-        print(f"- 撤退提醒 {r['code']} {r['name']}，峰值回撤 {r['drawdown_pct']:.1f}%")
+        dd = r["drawdown_pct"]
+        print(f"- 撤退提醒 {r['code']} {r['name']} " + (f"峰值回撤 {dd:.1f}%" if dd is not None else "待复核"))
     stamp = started_at.strftime("%Y%m%d_%H%M")
     if args.proxy:
         stamp += "_proxy"
@@ -803,13 +823,16 @@ def main():
         "estimated_turnover_count": estimated_turnover_count,
         "tencent_batches": tencent_batches,
         "comparison": comparison,
-        "model": "v2",
+        "model": "v3",
         "market_breadth": breadth,
+        "market": market,
         "strong_only": args.strong_only,
         "strong": strong,
         "withdrawals": withdrawals,
         "top": records,
     }
+    store.save(started_at, source, mode, rows, records, market=market, generated_at=generated_at,
+               model="v3", notes=notes, data_source=source_label)
     csv_path = os.path.join(OUTPUT_DIR, "top10_{}.csv".format(stamp))
     json_path = os.path.join(OUTPUT_DIR, "top10_{}.json".format(stamp))
     report = pd.DataFrame(records) if records else pd.DataFrame(columns=["rank", *rows[0]])

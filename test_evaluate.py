@@ -34,7 +34,7 @@ class BacktestTests(TestCase):
         samples = []
         for day in range(20):
             for i in range(20):
-                features = [i/20] + [.5]*5
+                features = [i/20] + [.5]*(len(WEIGHTS)-1)
                 samples.append((day, features, int(i >= 10)))
         weights = learn(samples)
         self.assertAlmostEqual(sum(weights), 1)
