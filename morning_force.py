@@ -3,7 +3,7 @@
 """
 A股早盘资金合力 Top10 选股
 
-V2 按订单方向、增量持续性、资金强度、行业、量价及加速度评分。
+V3 按订单方向、增量持续性、资金强度、行业、量价及加速度评分。
 保留负流入观测用于识别撤退，风险单列。
 
 数据源（自动降级，绝不编造数据）：
@@ -48,7 +48,8 @@ import requests
 
 from market import summary, external_market, enrich
 from force_model import assess, peers
-from snapshots import SnapshotStore, dashboard
+from snapshots import SnapshotStore
+from dashboard import render
 
 
 def now():
@@ -475,6 +476,9 @@ def legacy_scores(df):
 def prepare_observation(row, at, info, live):
     """保留来源时间，无法验证时明确标记。时间偏离过大时停止区间计算。"""
     row.update(info)
+    for key in ("super_net","big_net","mid_net","small_net","shares","volume_ratio"):
+        if row.get(key) is not None and not math.isfinite(row[key]):
+            row[key] = None
     row.setdefault("flow_at", at.isoformat())
     taken = datetime.fromisoformat(row["flow_at"])
     spot = datetime.fromisoformat(row.get("spot_at") or at.isoformat())
@@ -747,7 +751,8 @@ def main():
     market = summary(context.get("spot"), info)
     market["strong_count"] = len(strong)
     if args.market:
-        market.update(external_market(notes))
+        market.update(external_market(notes, started_at))
+        market["observed_at"] = now().isoformat()
     if mode == "morning_live":
         enrich(market, store.market_history(started_at, source), started_at)
     if rows and sum(r["usable"] for r in rows)/len(rows) < .8:
@@ -765,6 +770,10 @@ def main():
                      f"上涨家数占比 {breadth['rising_pct']:.1f}%")
     if not any(r["sector_score"] is not None for r in rows):
         notes.append("无可比行业样本，板块项按中性分处理")
+    for note in notes:
+        if note.startswith("告警"):
+            with (Path(OUTPUT_DIR)/"alerts.log").open("a",encoding="utf8") as log:
+                print(started_at.isoformat(),note,file=log)
     notes.append(f"不参与区间计算 {sum(not r['usable'] for r in rows)} 只，"
                  f"确认强合力 {len(strong)} 只，资金撤退 {len(withdrawals)} 只")
     print("# A股资金合力 Top{} {}".format(args.top, mode_label))
@@ -809,7 +818,7 @@ def main():
                 print(f"- {label}：{'、'.join(stocks) or '无'}")
 
     print("\n> 免费资金流为按成交单大小分类的估算，非真实机构账户；仅供参考，不是投资建议。")
-    generated_at = now().isoformat(timespec="seconds")
+    generated_at = now().isoformat(timespec="microseconds")
     print(f"- 榜单生成时间：{generated_at}")
     meta = {
         "started_at": started_at.isoformat(timespec="seconds"),
@@ -840,7 +849,8 @@ def main():
         if col not in report:
             report[col] = [r[col] for r in records]
     report.to_csv(csv_path, index=False, encoding="utf-8-sig")
-    dashboard(Path(OUTPUT_DIR) / ("proxy.html" if args.proxy else "latest.html"), meta)
+    render(OUTPUT_DIR, started_at.date().isoformat(), source, mode,
+           Path(OUTPUT_DIR) / ("proxy.html" if args.proxy else "latest.html"))
     # 复核进程只读取已写完的 JSON，避免并行执行时读到半份首版。
     fd, temp_path = tempfile.mkstemp(dir=OUTPUT_DIR, suffix=".tmp")
     try:

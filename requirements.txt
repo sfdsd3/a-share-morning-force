@@ -1,5 +1,5 @@
 # 主环境依赖（实测版本：akshare 1.20.73 / pandas 3.1.2 / requests 2.34.2）
-akshare>=1.14
+akshare>=1.20.76
 pandas>=2.0
 requests>=2.31
 numpy>=1.24

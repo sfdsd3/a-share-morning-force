@@ -18,7 +18,7 @@ def slots(at):
     if at.weekday() >= 5:
         return
     start = at.replace(hour=9, minute=35, second=0, microsecond=0)
-    for i in range(18):  # 09:35 .. 11:00，给 10:30 的信号留下 30 分钟验证期
+    for i in range(19):  # 09:35 .. 11:05，给 10:30 的信号留下 30 分钟验证期
         target = start + timedelta(minutes=5*i)
         if at < target + timedelta(minutes=1):
             yield target

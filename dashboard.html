@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>早盘资金合力 · V3</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f4f6;color:#172a3d;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1400px;margin:auto;padding:24px 4%}header,nav,.row,.metrics{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.row{justify-content:space-between}h1,h2,p{margin:0}h1{font-size:27px}h2{font-size:17px}small,footer{color:#526477}
+section,.metrics{border:1px solid #dae1e7;border-radius:12px;background:white;margin:16px 0;padding:18px}
+.metrics{background:#112f43;color:#b9d4df;justify-content:space-around}.metrics b{display:block;color:white;font-size:23px}
+button,select{font:inherit;background:#edf2f5;border:0;border-radius:6px;padding:7px 12px;color:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#0e6662;color:white}nav{gap:6px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(290px,1fr);gap:16px}.grid section{margin:0;min-width:0}
+.scroll{overflow:auto;max-height:470px}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:right}
+th,td{padding:10px 8px;border-bottom:1px solid #e6ebef}th{color:#536779;font-weight:500;position:sticky;top:0;background:white}
+td:first-child,th:first-child{text-align:left}td button{padding:2px;background:none;color:#075f69;font-weight:bold}
+tr.selected{background:#e4f5f1}.heat{display:grid;grid-template-columns:repeat(auto-fit,minmax(122px,1fr));gap:6px;margin-top:12px}
+.heat div{padding:10px;border-radius:6px}.heat b{display:block}svg{width:100%;margin-top:12px}dl{display:grid;grid-template-columns:1fr 1fr;gap:8px}dd{text-align:right;margin:0}
+footer{margin:16px 0;overflow-wrap:anywhere}.alert{color:#9a361b}#indices{color:#405871;margin-top:10px}#empty{padding:18px}
+@media(max-width:940px){.grid{grid-template-columns:1fr}main{padding:14px}section{padding:12px}.metrics div{width:46%}h1{font-size:23px}}
+</style></head><body><main>
+<header><div><h1>早盘资金合力</h1><small id="context"></small></div><label>快照时间 <select id="time"></select></label></header>
+<div id="indices"></div><div class="metrics" id="metrics"></div>
+<div class="grid"><section><nav id="tabs"></nav><div class="scroll"><table><thead><tr><th>股票</th><th>合力分</th><th>近 5 分钟 / 万</th><th>资金方向</th><th>趋势</th><th>覆盖度</th></tr></thead><tbody id="list"></tbody></table></div><p id="empty"></p></section>
+<section><h2 id="stock">个股详情</h2><div id="chart"></div><dl id="details"></dl></section></div>
+<section><div class="row"><h2>板块表现</h2><select id="group" aria-label="板块来源"><option value="industries">同花顺行业</option><option value="concepts">新浪概念</option><option value="sectors">本地行业分类</option></select></div><div id="heat" class="heat"></div></section>
+<section><h2>历史验证 · V3</h2><div id="evaluation"></div></section>
+<footer id="notes"></footer></main>
+<script>
+const data=__PAYLOAD__;
+const el=id=>document.getElementById(id);
+const fmt=(n,k=1)=>Number.isFinite(n)?n.toFixed(k):'—';
+const amount=n=>n==null?'—':fmt(n/10000);
+const labels={top:'观察排名',strong:'确认强合力',fast:'加速流入',exits:'撤退跟踪'};
+let tab='top',selected,frame;
+function node(tag,text,parent){const item=document.createElement(tag);item.textContent=text;parent.append(item);return item}
+data.frames.forEach((f,i)=>el('time').add(new Option(f.time,i)));
+el('time').selectedIndex=data.frames.length-1;
+function heat(){
+ const box=el('heat');box.replaceChildren();
+ const rows=[...(frame.market[el('group').value]||[])].sort((a,b)=>b.change-a.change);
+ if(!rows.length)box.textContent='当前快照缺少该分类数据';
+ const sample=rows.length>18?[...rows.slice(0,9),...rows.slice(-9)]:rows;
+ for(const r of sample){
+  const tile=node('div',r.name,box);node('b',fmt(r.change,2)+'%',tile);
+  tile.style.background='hsl('+(r.change>0?8:165)+' 60% '+(97-Math.min(15,Math.abs(r.change)*4))+'%)';
+  if(r.net!=null)node('small','净额 '+fmt(r.net,2)+' 亿',tile);
+  if(r.leader)node('small',' · '+r.leader,tile);
+  if(r.inflow_streak)node('small',' · 连增 '+r.inflow_streak+' 段',tile);
+ }
+}
+function detail(r){
+ el('stock').textContent=r?r.name+' · '+r.code:'个股详情';
+ const box=el('chart'),dl=el('details');box.replaceChildren();dl.replaceChildren();
+ if(!r)return;
+ const series=data.frames.slice(0,el('time').selectedIndex+1).map(f=>f.rows[r.code]?.main_net);
+ const values=series.filter(Number.isFinite);
+ node('small','累计主力净额（万元） · '+amount(r.main_net),box);
+ if(values.length>1){
+  const min=Math.min(...values),span=Math.max(...values)-min||1;
+  const pts=series.map((n,i)=>Number.isFinite(n)?((i&&Number.isFinite(series[i-1]))?'L':'M')+(6+288*i/(series.length-1))+','+(82-74*(n-min)/span):'').join(' ');
+  box.insertAdjacentHTML('beforeend','<svg viewBox="0 0 300 92" role="img" aria-label="累计净额走势"><path d="'+pts+'" fill="none" stroke="#087c73" stroke-width="2.5"/></svg>');
+ }else node('p','等待下一次有效采集',box);
+ for(const [key,value] of Object.entries({'分单口径':r.direction_basis,'超大单 / 万':amount(r.super_5m),'大单 / 万':amount(r.big_5m),'中单 / 万':amount(r.mid_5m),'小单 / 万':amount(r.small_5m),'区间净占比':fmt(r.interval_pct)+'%','资金回撤':fmt(r.drawdown_pct)+'%','风险':r.risk})){
+  node('dt',key,dl);node('dd',value??'—',dl);
+ }
+}
+function draw(){
+ frame=data.frames[el('time').selectedIndex];const m=frame.market;
+ const modes={proxy_full_day:'代理样本',morning_live:'早盘',afternoon_live:'午盘',outside_session:'时段外'};
+ el('context').textContent=[data.day,modes[data.mode],data.source==='em'?'东方财富':'腾讯',frame.ready?.slice(11,19)].join(' · ');
+ el('indices').textContent=[...new Map((m.indices||[]).map(r=>[r.name,r])).values()].map(r=>r.name+' '+fmt(r.change,2)+'%').join('　');
+ const extra=['上涨 '+(m.rising??'—')+' / 下跌 '+(m.falling??'—')];
+ if(m.limit_up!=null)extra.push('涨停 '+m.limit_up);
+ if(m.limit_down!=null)extra.push('跌停 '+m.limit_down);
+ if(m.turnover_change_pct!=null)extra.push('成交额较上次同期 '+fmt(m.turnover_change_pct)+'%');
+ if(m.strong_change!=null)extra.push('强合力变化 '+m.strong_change);
+ el('indices').textContent+='　'+extra.join('　');
+ el('metrics').replaceChildren();
+ for(const [k,v] of Object.entries({'市场上涨占比':fmt(m.up_pct)+'%','成交额 / 亿':m.turnover?fmt(m.turnover/1e8,0):'—','强合力 / 只':frame.strong.length,'撤退跟踪 / 只':frame.exits.length})){
+  node('b',v,node('div',k,el('metrics')));
+ }
+ el('tabs').replaceChildren();el('list').replaceChildren();
+ for(const [k,v] of Object.entries(labels)){
+  const b=node('button',v+' '+frame[k].length,el('tabs'));b.setAttribute('aria-pressed',k===tab);
+  b.onclick=()=>{tab=k;draw()};
+ }
+ const ids=frame[tab];if(!ids.includes(selected))selected=ids[0];
+ el('empty').textContent=ids.length?'':'当前时点暂无符合条件的记录';
+ for(const id of ids){
+  const r=frame.rows[id];if(!r)continue;
+  const tr=node('tr','',el('list'));if(id===selected)tr.className='selected';
+  node('button',r.name+' '+id,node('td','',tr)).onclick=()=>{selected=id;draw()};
+  for(const val of [fmt(r.force_score),amount(r.net_5m),r.structure,r.trend,fmt(r.confidence)+'%'])node('td',val,tr);
+ }
+ detail(frame.rows[selected]);heat();
+ el('notes').textContent=frame.notes.join(' · ');el('notes').className=frame.notes.some(n=>n.includes('告警'))?'alert':'';
+}
+const params=new URLSearchParams(location.hash.slice(1));
+if(Object.hasOwn(labels,params.get("tab")))tab=params.get("tab");
+selected=params.get("selected");
+if(["industries","concepts","sectors"].includes(params.get("group")))el("group").value=params.get("group");
+el('time').onchange=draw;el('group').onchange=heat;draw();
+for(const [h,result] of Object.entries(data.analysis)){
+ const v=result.v3;if(v)node('p',h+' · 资金继续流入 '+fmt(v.flow_hit_pct)+'% · 有效 '+v.observed+' / '+v.selected+' · 平均收益 '+fmt(v.mean_return_pct,2)+'%',el('evaluation'));
+}
+if(!el('evaluation').childElementCount)el('evaluation').textContent='暂无 V3 实采验证结果';
+if(data.live)setInterval(()=>{
+ if(el('time').selectedIndex===data.frames.length-1){
+  const url=new URL(location.href);
+  url.hash=new URLSearchParams({tab,selected:selected||'',group:el('group').value});
+  history.replaceState(null,'',url);location.reload();
+ }
+},60000);
+</script></body></html>

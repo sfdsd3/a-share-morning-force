@@ -144,3 +144,14 @@ class PipelineTests(unittest.TestCase):
         store.save(START+timedelta(minutes=5), "tencent", "morning_live",
                    [point(1, 16)], [])
         self.assertIn("600001", store.watch(START+timedelta(minutes=10)))
+
+    def test_em_amounts(self):
+        fields = {"代码":"000001","名称":"测试","最新价":10,"今日涨跌幅":1}
+        for name, amount in zip(["主力","超大单","大单","中单","小单"],[10,6,4,1,-11]):
+            fields[f"今日{name}净流入-净额"]=amount*1e6
+            fields[f"今日{name}净流入-净占比"]=amount
+        with patch("akshare.stock_fund_flow_individual_rank_em",return_value=pd.DataFrame([fields])):
+            frame, err = app.fetch_em_fundflow(retries=0)
+        self.assertIsNone(err)
+        self.assertEqual(frame.iloc[0]["super_net"],6e6)
+        self.assertEqual(frame.iloc[0]["small_net"],-11e6)
